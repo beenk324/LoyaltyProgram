@@ -25,6 +25,8 @@ import logoHero from "@assets/logo-kaspersky-cup.png";
 import { useTranslation } from "@/hooks/useTranslation";
 import { isAdminRole } from "@/lib/roles";
 import { Footer } from "@/components/layout/footer";
+import { useSocket } from "@/hooks/useSocket";
+import { useQueryClient } from "@tanstack/react-query";
 
 interface UserStats {
   totalPoints: number;
@@ -32,14 +34,18 @@ interface UserStats {
   totalDeals: number;
   pendingDeals: number;
   redeemedRewards: number;
+  totalGoals: number;
+  monthlyGoals: number;
 }
 
 interface Deal {
   id: string;
   productName: string;
   dealValue: string;
+  dealType: string;
   pointsEarned: number;
   status: string;
+  closeDate: string;
   createdAt: string;
 }
 
@@ -56,7 +62,11 @@ export default function Dashboard() {
   const [isDealModalOpen, setIsDealModalOpen] = useState(false);
   const [currentSlide, setCurrentSlide] = useState(0);
   const [failedImages, setFailedImages] = useState<Set<string>>(new Set());
+  const [dealsPage, setDealsPage] = useState(1);
+  const dealsPerPage = 10;
   const [, navigate] = useLocation();
+  const socket = useSocket();
+  const queryClient = useQueryClient();
 
   const { data: user } = useQuery<AuthUser>({
     queryKey: ["/api/auth/me"],
@@ -69,12 +79,42 @@ export default function Dashboard() {
     }
   }, [user, navigate]);
 
+  // Listen for real-time updates via Socket.IO
+  useEffect(() => {
+    if (!socket || !user) return;
+
+    // Listen for deal approval events
+    const handleDealApproved = (data: { userId: string; dealId: string; points: number }) => {
+      console.log('🔔 Deal approved event received:', data);
+      
+      // Only refresh if it's for the current user
+      if (data.userId === user.id) {
+        // Invalidate and refetch user stats
+        queryClient.invalidateQueries({ queryKey: ["/api/users/stats"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/deals/recent"] });
+        
+        console.log('✅ Dashboard stats refreshed automatically');
+      }
+    };
+
+    socket.on('dealApproved', handleDealApproved);
+
+    return () => {
+      socket.off('dealApproved', handleDealApproved);
+    };
+  }, [socket, user, queryClient]);
+
   const { data: stats, isLoading: statsLoading } = useQuery<UserStats>({
     queryKey: ["/api/users/stats"],
   });
 
   const { data: recentDeals, isLoading: dealsLoading } = useQuery<Deal[]>({
     queryKey: ["/api/deals/recent"],
+    queryFn: async () => {
+      const response = await fetch("/api/deals/recent?limit=1000", { credentials: "include" });
+      if (!response.ok) throw new Error("Failed to fetch deals");
+      return response.json();
+    },
     select: (data) => data || [],
   });
 
@@ -164,28 +204,28 @@ export default function Dashboard() {
               
               {/* Right side - Stats Cards */}
               <div className="flex flex-col space-y-4 mt-8 lg:mt-0 lg:ml-8 min-w-[280px]">
-                {/* Available Points Card */}
+                {/* Total Goals Card */}
                 <div className="bg-white/80 backdrop-blur-sm rounded-lg p-4 flex items-center space-x-4 points-card green-background">
                   <div className="w-12 h-12 bg-white rounded-full flex items-center justify-center">
                     <Coins className="text-gray-700 h-6 w-6 text-green-600" />
                   </div>
                   <div className="flex-1">
-                    <div className="text-gray-600 text-sm">{t('dashboard.availablePoints')}</div>
-                    <div className="text-2xl font-bold text-gray-900" data-testid="text-available-points">
-                      {statsLoading ? "..." : stats?.availablePoints?.toLocaleString() || "0"}
+                    <div className="text-gray-600 text-sm">{t('dashboard.totalGoalsAccumulated')}</div>
+                    <div className="text-2xl font-bold text-gray-900" data-testid="text-total-goals">
+                      {statsLoading ? "..." : stats?.totalGoals?.toFixed(1) || "0"}
                     </div>                    
                   </div>
                 </div>
 
-                {/* Pending Deals Card */}
+                {/* Monthly Goals Card */}
                 <div className="bg-white/80 backdrop-blur-sm rounded-lg p-4 flex items-center space-x-4 white-background">
                   <div className="w-12 h-12 bg-white rounded-full flex items-center justify-center green-background">
                     <Handshake className="text-gray-700 h-6 w-6 white-text" />
                   </div>
                   <div className="flex-1">
-                    <div className="text-gray-600 text-sm">{t('dashboard.pendingDeals')}</div>
-                    <div className="text-2xl font-bold text-gray-900" data-testid="text-pending-deals">
-                      {statsLoading ? "..." : stats?.pendingDeals || "0"}
+                    <div className="text-gray-600 text-sm">{t('dashboard.monthlyGoals')}</div>
+                    <div className="text-2xl font-bold text-gray-900" data-testid="text-monthly-goals">
+                      {statsLoading ? "..." : stats?.monthlyGoals?.toFixed(1) || "0"}
                     </div>
                     <div className="text-gray-500 text-xs">{t('dashboard.awaitingApproval')}</div>
                   </div>
@@ -503,7 +543,7 @@ export default function Dashboard() {
             <div className="px-6 py-5">
               <div className="flex justify-between items-center">
                 <h3 className="text-xl font-semibold text-white">{t('dashboard.plays')}</h3>
-                <p className="white-text">{t('dashboard.accumulated')} <strong><span className="text-green-600">{statsLoading ? "..." : stats?.availablePoints?.toLocaleString() || "0"} {t('deals.points').toLowerCase()}</span></strong></p>
+                <p className="white-text">{t('dashboard.accumulated')} <strong><span className="text-green-600">{statsLoading ? "..." : stats?.totalGoals?.toFixed(1) || "0"} goles</span></strong></p>
               </div>
             </div>
             <div className="overflow-x-auto">
@@ -533,18 +573,26 @@ export default function Dashboard() {
                         {t('deals.points').toUpperCase()}
                       </th>
                       <th className="px-6 py-4 text-left text-sm font-semibold text-white uppercase tracking-wider">
-                        FECHA
+                        {t('dashboard.saleDate').toUpperCase()}
                       </th>
                       <th className="px-6 py-4 text-left text-sm font-semibold text-white uppercase tracking-wider">
-                        {t('deals.status').toUpperCase()}
+                        {t('dashboard.registrationDate').toUpperCase()}
+                      </th>
+                      <th className="px-6 py-4 text-left text-sm font-semibold text-white uppercase tracking-wider">
+                        {t('dashboard.status').toUpperCase()}
                       </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-blue-800">
-                    {recentDeals.map((deal) => {
-                      // Calcular goles: cada $2000 = 1 gol
+                    {recentDeals
+                      .slice((dealsPage - 1) * dealsPerPage, dealsPage * dealsPerPage)
+                      .map((deal) => {
+                      // Calcular goles según el tipo de deal:
+                      // NEW_CLIENT: cada $1000 = 1 gol
+                      // RENEWAL: cada $2000 = 1 gol
                       const dealValueNum = Number(deal.dealValue);
-                      const goals = (dealValueNum / 2000).toFixed(1);
+                      const rate = deal.dealType === 'new_customer' ? 1000 : 2000;
+                      const goals = (dealValueNum / rate).toFixed(1);
                       
                       return (
                       <tr key={deal.id} data-testid={`row-deal-${deal.id}`} className="transition-colors">
@@ -556,6 +604,13 @@ export default function Dashboard() {
                         </td>
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-white font-medium">
                           {goals}
+                        </td>
+                        <td className="px-6 py-4 whitespace-nowrap text-sm text-white">
+                          {new Date(deal.closeDate).toLocaleDateString('es-ES', { 
+                            year: 'numeric', 
+                            month: '2-digit', 
+                            day: '2-digit' 
+                          })}
                         </td>
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-white">
                           {new Date(deal.createdAt).toLocaleDateString('es-ES', { 
@@ -589,6 +644,40 @@ export default function Dashboard() {
                 </div>
               )}
             </div>
+            
+            {/* Pagination Controls */}
+            {recentDeals && recentDeals.length > dealsPerPage && (
+              <div className="px-6 py-4 bg-blue-900 border-t flex items-center justify-between green-background">
+                <div className="text-sm text-gray-900">
+                  {t('dashboard.showing')} {((dealsPage - 1) * dealsPerPage) + 1} - {Math.min(dealsPage * dealsPerPage, recentDeals.length)} de {recentDeals.length} {t('admin.deals')}
+                </div>
+                <div className="flex gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setDealsPage(p => Math.max(1, p - 1))}
+                    disabled={dealsPage === 1}
+                    className="hover:green-background text-gray-900 green-background gray-border"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                    {t('dashboard.previous')}
+                  </Button>
+                  <div className="flex items-center gap-2 px-3 text-gray-900">
+                    Página {dealsPage} de {Math.ceil(recentDeals.length / dealsPerPage)}
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setDealsPage(p => Math.min(Math.ceil(recentDeals.length / dealsPerPage), p + 1))}
+                    disabled={dealsPage >= Math.ceil(recentDeals.length / dealsPerPage)}
+                    className="hover:green-background text-gray-900 green-background gray-border"
+                  >
+                    {t('dashboard.next')}
+                    <ChevronRight className="h-4 w-4" />
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
         </div>

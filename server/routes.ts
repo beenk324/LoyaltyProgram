@@ -723,6 +723,27 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const { region, ...dealBody } = req.body;
       
+      // Validar si ya existe un deal con el mismo número de licencia
+      if (dealBody.licenseAgreementNumber) {
+        const existingDeal = await storage.getDealByLicenseNumber(dealBody.licenseAgreementNumber);
+        if (existingDeal) {
+          return res.status(409).json({ 
+            code: 'DUPLICATE_LICENSE_NUMBER',
+            message: 'A deal with this license agreement number already exists',
+            licenseNumber: dealBody.licenseAgreementNumber,
+            existingDeal: {
+              id: existingDeal.id,
+              licenseAgreementNumber: existingDeal.licenseAgreementNumber,
+              productType: existingDeal.productType,
+              productName: existingDeal.productName,
+              dealValue: existingDeal.dealValue,
+              status: existingDeal.status,
+              createdAt: existingDeal.createdAt
+            }
+          });
+        }
+      }
+      
       // Convert region name to regionId
       let regionId = null;
       if (region) {
@@ -2695,14 +2716,26 @@ export async function registerRoutes(app: Express): Promise<Server> {
           continue;
         }
 
-        // Map type to product type
-        let productType: "software" | "hardware" | "equipment";
+        // Map type to dealType (NEW CLIENT vs RENEWAL)
+        let dealType: "new_customer" | "renewal";
         if (typeOfDeal === "NEW CLIENT" || typeOfDeal === 'SOFTWARE') {
-          productType = "software";
+          dealType = "new_customer";
         } else if (typeOfDeal === "RENEWAL" || typeOfDeal === 'HARDWARE') {
-          productType = "hardware";
+          dealType = "renewal";
         } else {
-          productType = "equipment";
+          dealType = "new_customer"; // Default to new_customer
+        }
+
+        // For Kaspersky, productType is always software
+        const productType: "software" | "hardware" | "equipment" = "software";
+
+        // Check for duplicate license agreement number
+        if (dealId) {
+          const existingDeal = await storage.getDealByLicenseNumber(dealId);
+          if (existingDeal) {
+            errors.push(`Row ${i + 1}: Duplicate license agreement number '${dealId}' (already exists as deal #${existingDeal.id})`);
+            continue;
+          }
         }
 
         const dealStatus = status as "pending" | "approved" | "rejected";
@@ -2711,6 +2744,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         dealsToInsert.push({
           userId: user.id,
           productType: productType,
+          dealType: dealType,
           productName: dealId ? `${typeOfDeal} - Deal #${dealId}` : `${typeOfDeal} Deal`,
           dealValue: amountStr,
           quantity: 1,
@@ -2745,13 +2779,52 @@ export async function registerRoutes(app: Express): Promise<Server> {
               description: `Points earned from bulk imported deal: ${dealData.productName}`,
             });
             
-            // Enviar email al usuario notificando los goles registrados
+            // Calculate and register goals for approved deals
             const dealUser = await storage.getUser(dealData.userId);
-            if (dealUser) {
+            if (dealUser && dealUser.region && dealUser.regionCategory) {
+              // Get region configuration to calculate goals
+              const regionConfigs = await storage.getAllRegionConfigs();
+              const regionConfig = regionConfigs.find(config => 
+                config.region === dealUser.region &&
+                config.category === dealUser.regionCategory &&
+                (dealUser.regionSubcategory ? config.subcategory === dealUser.regionSubcategory : !config.subcategory)
+              );
+              
+              if (regionConfig) {
+                // Calculate goals based on deal type
+                const dealValue = parseFloat(dealData.dealValue);
+                const dealTypeValue = dealData.dealType; // Use the actual dealType from the deal
+                const goalRate = dealTypeValue === "new_customer" 
+                  ? regionConfig.newCustomerGoalRate 
+                  : regionConfig.renewalGoalRate;
+                const goalsEarned = dealValue / goalRate;
+                
+                // Use deal's closeDate for month/year tracking
+                const transactionDate = new Date(dealData.closeDate);
+                
+                // Import db and goalsHistory
+                const { db } = await import("./db");
+                const { goalsHistory } = await import("@shared/schema");
+                
+                // Register goals in history
+                await db.insert(goalsHistory).values({
+                  userId: dealData.userId,
+                  dealId: deal.id,
+                  goals: goalsEarned.toFixed(2),
+                  month: transactionDate.getMonth() + 1,
+                  year: transactionDate.getFullYear(),
+                  regionConfigId: regionConfig.id,
+                  description: `${goalsEarned.toFixed(2)} goals from imported ${dealTypeValue} deal: ${dealData.productName}`,
+                });
+                
+                console.log(`📊 Goals registered for imported deal: ${goalsEarned.toFixed(2)} goals for ${transactionDate.getMonth() + 1}/${transactionDate.getFullYear()}`);
+              }
+              
+              // Send email to user
               const updatedUser = await storage.getUser(dealData.userId);
               const totalGoles = updatedUser?.points || 0;
               
-              // Detectar idioma preferido del usuario
+              // Detect preferred language
               const userLanguage = await detectPreferredLanguage(req);
               
               await sendGolesRegistradosEmail({
@@ -4079,9 +4152,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const configs = await storage.getRegionConfigs();
       
-      // Construir jerarquía: Región → Categorías → Subcategorías
+      // Construir jerarquía: Región → Subcategorías (independientes del segmento de mercado)
       const hierarchy: Record<string, {
-        categories: Record<string, string[]>
+        subcategories: string[]
       }> = {};
 
       for (const config of configs) {
@@ -4089,17 +4162,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
         // Inicializar región si no existe
         if (!hierarchy[config.region]) {
-          hierarchy[config.region] = { categories: {} };
-        }
-
-        // Inicializar categoría si no existe
-        if (!hierarchy[config.region].categories[config.category]) {
-          hierarchy[config.region].categories[config.category] = [];
+          hierarchy[config.region] = { subcategories: [] };
         }
 
         // Agregar subcategoría si existe y no está duplicada
-        if (config.subcategory && !hierarchy[config.region].categories[config.category].includes(config.subcategory)) {
-          hierarchy[config.region].categories[config.category].push(config.subcategory);
+        if (config.subcategory && !hierarchy[config.region].subcategories.includes(config.subcategory)) {
+          hierarchy[config.region].subcategories.push(config.subcategory);
         }
       }
 
